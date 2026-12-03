@@ -273,3 +273,7 @@ Pull requests were cross-reviewed across areas so every team member stayed famil
 Known limitations: the database is a single point of failure, edits support only equal splits and cannot change the payer, the history does not show who made a change, and there is no multi-currency support or native app.
 
 Overall, building SplitSecond showed how application-level invariants (integer cents, append-only versioning, row locking) and infrastructure-level resilience (stateful volumes, continuous WAL archiving, tested point-in-time restores, and multi-replica stateless routing) reinforce one another in a cloud-native financial web application.
+
+## Video Demo
+
+Video URL: https://drive.google.com/file/d/1PDNi6mzAEJSyrE6CFaraSvNXBRbnjCfy/view?usp=sharing
