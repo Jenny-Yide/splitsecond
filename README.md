@@ -2,6 +2,10 @@
 
 ECE1779 Cloud Computing, Fall 2026. Final project report.
 
+- **Live application:** [https://splitsecond.duckdns.org](https://splitsecond.duckdns.org) (sign up for a new account on the login page)
+- **Video demo:** [Google Drive](https://drive.google.com/file/d/1PDNi6mzAEJSyrE6CFaraSvNXBRbnjCfy/view?usp=sharing)
+- **AI interaction record:** [`ai-session.md`](ai-session.md)
+
 ## Team Information
 
 | Name | Student number | Email |
@@ -192,7 +196,19 @@ psql -X -v ON_ERROR_STOP=1 -d splitsecond_test_db -f backend/schema.sql
 python -m unittest discover -s backend/tests -v
 ```
 
+Without Docker, the tests connect to `splitsecond_test_db` and take the host, user and password from the standard libpq `PG*` variables (`PGHOST`, `PGUSER`, `PGPASSWORD`).
+
 There are 55 test cases that run against PostgreSQL. They cover splitting and rounding, versioning, delete and restore, settlements, bill finalization, the API, and three concurrency races (versioning, settlement and finalize). `tools/e2e_two_replicas.py` checks that an event from one replica reaches a WebSocket on the other.
+
+Manual verification of the key workflows (on http://localhost:8080 or the live URL):
+
+1. Sign up two users, A and B, in two different browsers (or one normal and one private window). A creates a group and adds B by username.
+2. A adds a $100.00 expense split equally. The Balances tab shows B owes A $50.00 in both browsers.
+3. A creates a live bill with a few items, tax and tip. Both users open it and claim items. Each claim appears in the other browser without a reload, even though `curl localhost:8080/health` shows requests are spread across two replicas. Finalize the bill and check that it appears as an expense and in History.
+4. Edit the $100.00 expense in both browsers at once. The second save gets a conflict warning. History shows both versions.
+5. Delete an expense, check that balances change, then restore it from History and check that balances return. Set the date on the Balances tab to yesterday to see past balances.
+6. Persistence: run `docker compose restart postgres` (or `docker compose down` and `up` without `-v`) and confirm the data is still there.
+7. Backups: `curl localhost:8080/health/backup` reports WAL archiving status. Run `docker compose stop seaweedfs` and within a few minutes it returns 503; start it again and it recovers.
 
 Kubernetes on minikube:
 
@@ -202,7 +218,19 @@ minikube start --driver=docker --cpus=2 --memory=4096
 minikube image build -t splitsecond-api:dev .
 minikube image build -t splitsecond-postgres:dev -f docker/postgres/Dockerfile .
 kubectl apply -k k8s/overlays/minikube
+kubectl -n splitsecond get pods  # wait for 2 api pods and postgres-0 to be Ready
+
+# minikube has no load balancer, so port-forward the Envoy Gateway and trust the local CA
+SVC=$(kubectl -n envoy-gateway-system get svc \
+    -l gateway.envoyproxy.io/owning-gateway-name=splitsecond -o name)
+kubectl -n envoy-gateway-system port-forward "$SVC" 8081:80 8443:443 &
+kubectl -n cert-manager get secret splitsecond-local-ca \
+    -o jsonpath='{.data.ca\.crt}' | base64 -d > /tmp/splitsecond-ca.crt
+curl --cacert /tmp/splitsecond-ca.crt --resolve splitsecond.test:8443:127.0.0.1 \
+    https://splitsecond.test:8443/health
 ```
+
+To use the UI, add `127.0.0.1 splitsecond.test` to `/etc/hosts` and open https://splitsecond.test:8443 (accept the local CA warning).
 
 Deploying to DigitalOcean: create a Container Registry, a private Spaces bucket and a one-node DOKS cluster, then run:
 
@@ -232,6 +260,7 @@ Repository layout:
 - `docs/`: infrastructure and API docs, screenshots
 - `.github/workflows/`: CI
 - `ai-session.md`: concrete AI interaction records and verification notes
+- `proposal-README.md`, `SplitSecond-presentation-v3.pptx`: project proposal and presentation slides
 
 Credentials: No private credentials are needed to run or test SplitSecond locally—secrets are generated from `.env.example` or `k8s/create-secrets.sh`, with SeaweedFS standing in for DigitalOcean Spaces. On the live deployment, any reviewer can create a new account directly from the Sign up screen.
 
@@ -245,20 +274,23 @@ The app runs on a one-node DOKS cluster (4 GiB, 2 vCPU) behind a DigitalOcean ma
 
 See [`ai-session.md`](ai-session.md) for concrete prompts, AI responses, and how our team evaluated and corrected them (plus [`proposal-README.md`](proposal-README.md) for initial proposal-stage exploration).
 
-- **Where and why AI contributed:** We framed the expense-splitting problem, integer-cent ledger invariants, and module boundaries ourselves first, then used AI tools to critique architecture trade-offs, scaffold Docker/Kubernetes/backup automation (`wal-g`, `pg_dump`, Kustomize overlays, GitHub Actions CI), troubleshoot cloud deployment on DOKS, and polish the mobile web UI and WebSocket state handling.
-- **Representative mistakes and limitations in AI output:** During DOKS deployment, the AI generated `k8s/doks-setup.sh` to install Envoy Gateway via Helm (mirroring minikube), which failed immediately on the cluster because DOKS manages the Gateway API CRDs itself and ships a built-in `cilium` `GatewayClass` (`ai-session.md`, Session 2). In the same rollout, the AI's initial image push commands omitted `zsh`-safe parameter braces, `--platform linux/amd64`, and `--provenance=false`, and then falsely diagnosed the resulting 5 KB DOCR manifest stub as hitting a 500 MB Starter registry quota when our account was already on the 5 GiB Basic tier (`ai-session.md`, Session 3). Earlier, we also rejected an AI proposal for CPU-based Horizontal Pod Autoscaling (inapplicable to low student traffic and useless for protecting our single stateful PostgreSQL instance) in favor of continuous WAL archiving, and had to add `timeout 120` after discovering `wal-g wal-push` hung silently during simulated storage outages (`ai-session.md`, Session 1).
-- **How correctness was verified:**
-  1. *Automated tests and CI:* 55 PostgreSQL-backed unit, API, and multi-threaded concurrency tests (`test_versioning_concurrency.py`, `test_finalize_concurrency.py`, `test_settlement_concurrency.py`), a two-replica Compose smoke check, and `kubeconform` manifest validation run on every push and PR, complemented by `tools/e2e_two_replicas.py` and a 150-second WebSocket session test through the Gateway.
-  2. *Documentation and live cluster/UI inspection:* PostgreSQL `LISTEN/NOTIFY` post-commit delivery and no-replay behavior were verified against official PostgreSQL documentation (motivating full bill re-fetch on reconnect); cloud fixes were verified via `kubectl get crd/gatewayclass/certificate` and `doctl registry repository list-tags`; and UI/WebSocket fixes (`[hidden]` CSS override and `ws.onclose` race) were verified across `390px` mobile and `1024px` desktop viewports (`ai-session.md`, Session 4).
-  3. *Outage injection and restore drills:* Stopping local S3 (`SeaweedFS`) verified `/health/backup` lag (75 s), failure (135 s), and recovery (30 s) transitions, and four minikube restore drills with `backup/verify_balances.py` and `backup/drill_writer.py` caught two `restore-pitr.sh` bugs and measured a 107 s RPO and 66 s RTO with exact balance agreement.
+Where AI contributed: we designed the ledger model (integer cents, append-only versions, module boundaries) ourselves, then used AI tools to critique architecture trade-offs, draft Docker, Kubernetes and backup automation (wal-g, pg_dump, Kustomize overlays, GitHub Actions), debug the DOKS deployment, and polish the mobile UI and WebSocket reconnect handling.
+
+Representative mistake: the AI wrote `k8s/doks-setup.sh` to install Envoy Gateway with Helm, copying the minikube setup. It failed on the cluster because DOKS manages the Gateway API CRDs itself and already provides a `cilium` GatewayClass, so we switched the DOKS overlay to Cilium (`ai-session.md`, Session 2). Other examples in `ai-session.md` include image push commands that produced unusable DOCR tags followed by a wrong diagnosis of a registry quota problem (Session 3), a CPU auto-scaling suggestion we rejected because it does not protect a single database, and a `wal-g wal-push` command with no timeout that hung during a storage outage (Session 1).
+
+How correctness was verified:
+
+- Automated tests and CI: 55 PostgreSQL-backed tests including three concurrency races, a two-replica Compose smoke test and kubeconform validation on every push and pull request, plus `tools/e2e_two_replicas.py` and a 150-second WebSocket test through the Gateway.
+- Documentation and inspection: LISTEN/NOTIFY delivery and no-replay behavior were checked against the PostgreSQL documentation, cloud fixes with `kubectl get crd,gatewayclass,certificate` and `doctl registry repository list-tags`, and UI fixes at 390 px and 1024 px viewports (Session 4).
+- Fault injection and restore drills: stopping the local S3 service exercised every `/health/backup` state, and the restore drills caught two bugs in `restore-pitr.sh` and measured a 107 s RPO and 66 s RTO with balances matching exactly.
 
 ## Individual Contributions
 
 Aligned with the repository's Git commit and pull request history:
 
-- **Cheng Zhao** (`chengzhao363` — PR #1 / `53bd572`, `c1a0e1c`): Ledger core and data layer (`backend/schema.sql`, `backend/ledger/`, and 11 ledger and concurrency test suites in `backend/tests/`). Designed and implemented the PostgreSQL schema, deterministic integer-cent splitting and largest-remainder rounding across equal, exact, and shares modes, append-only expense versioning with `SELECT ... FOR UPDATE` optimistic concurrency, soft delete and restore, historical balance queries (`get_balances_at`), greedy `n − 1` settle-up, idempotent settlement recording, itemized bill finalization, and automated concurrency race tests.
+- **Cheng Zhao** (`chengzhao363` — [PR #1](https://github.com/Jenny-Yide/splitsecond/pull/1) / `53bd572`, `c1a0e1c`): Ledger core and data layer (`backend/schema.sql`, `backend/ledger/`, and 11 ledger and concurrency test suites in `backend/tests/`). Designed and implemented the PostgreSQL schema, deterministic integer-cent splitting and largest-remainder rounding across equal, exact, and shares modes, append-only expense versioning with `SELECT ... FOR UPDATE` optimistic concurrency, soft delete and restore, historical balance queries (`get_balances_at`), greedy `n − 1` settle-up, idempotent settlement recording, itemized bill finalization, and automated concurrency race tests.
 - **Jenny Qin** (`Jenny-Yide` — `820a0be`, `6894516`, `4eeae61`, `7569f16`): Application layer, realtime protocol, and documentation (`backend/app/api.py`, `auth.py`, `db.py`, `main.py`, `realtime.py`, `backend/app/static/`, `backend/tests/test_api.py`, `tools/e2e_two_replicas.py`, `docs/api.md`). Implemented the FastAPI REST routes, bcrypt + JWT authentication and group-membership authorization, live-bill item claiming (`FOR SHARE` vs. `FOR UPDATE`), cross-replica WebSockets backed by PostgreSQL `LISTEN/NOTIFY`, the mobile-first single-page web UI, the 18 API integration tests, the two-replica WebSocket E2E check, and the report screenshots and user guide.
-- **Fuchun Chai** (`fuchun.chai` — PRs #2, #3, #4, #6, #10, #12, #13 and backup/restore commits `b7212da`–`198f64b`): Cloud infrastructure, persistence, backup/recovery, CI, and UI polish (`Dockerfile`, `docker/`, `docker-compose.yml`, `nginx/`, `k8s/`, `backup/`, `.github/workflows/ci.yml`, `docs/infra.md`, `backend/app/static/`, `ai-session.md`). Built the Docker and two-replica Compose stack, minikube and DOKS Kustomize overlays, Gateway API routing (Envoy on minikube, Cilium on DOKS) with `cert-manager` / Let's Encrypt HTTPS, the `wal-g` continuous WAL archive + base-backup sidecar + `pg_dump` CronJob pipeline to DigitalOcean Spaces, PITR restore tooling and measured minikube restore drills, `/livez` + `/health` + `/health/backup` monitoring, GitHub Actions CI, and frontend visual/WebSocket polish.
+- **Fuchun Chai** (`fuchunchai` — PRs [#2](https://github.com/Jenny-Yide/splitsecond/pull/2)–[#10](https://github.com/Jenny-Yide/splitsecond/pull/10), [#12](https://github.com/Jenny-Yide/splitsecond/pull/12), [#13](https://github.com/Jenny-Yide/splitsecond/pull/13), [#15](https://github.com/Jenny-Yide/splitsecond/pull/15), [#16](https://github.com/Jenny-Yide/splitsecond/pull/16)): Cloud infrastructure, persistence, backup/recovery, CI, and UI polish (`Dockerfile`, `docker/`, `docker-compose.yml`, `nginx/`, `k8s/`, `backup/`, `.github/workflows/ci.yml`, `docs/infra.md`, `backend/app/static/`, `ai-session.md`). Built the Docker and two-replica Compose stack, minikube and DOKS Kustomize overlays, Gateway API routing (Envoy on minikube, Cilium on DOKS) with `cert-manager` / Let's Encrypt HTTPS, the `wal-g` continuous WAL archive + base-backup sidecar + `pg_dump` CronJob pipeline to DigitalOcean Spaces, PITR restore tooling and measured minikube restore drills, `/livez` + `/health` + `/health/backup` monitoring, GitHub Actions CI, and frontend visual/WebSocket polish.
 
 Pull requests were cross-reviewed across areas so every team member stayed familiar with the full stack.
 
@@ -273,7 +305,3 @@ Pull requests were cross-reviewed across areas so every team member stayed famil
 Known limitations: the database is a single point of failure, edits support only equal splits and cannot change the payer, the history does not show who made a change, and there is no multi-currency support or native app.
 
 Overall, building SplitSecond showed how application-level invariants (integer cents, append-only versioning, row locking) and infrastructure-level resilience (stateful volumes, continuous WAL archiving, tested point-in-time restores, and multi-replica stateless routing) reinforce one another in a cloud-native financial web application.
-
-## Video Demo
-
-Video URL: https://drive.google.com/file/d/1PDNi6mzAEJSyrE6CFaraSvNXBRbnjCfy/view?usp=sharing
